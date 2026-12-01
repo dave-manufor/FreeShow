@@ -755,7 +755,7 @@ function mediaFramesFor(id: string): { frame: MediaFrame; alpha: number }[] {
 // newest capture sent per output
 const newestCapture = new Map<string, { pipe: number; seq: number }>()
 
-async function captureAndSend(id: string, source: any, opts: { pipe?: number; size: { width: number; height: number }; ratio: number; framerate: number; memberFramerates?: { [id: string]: number }; format: number; mainFormat?: number; transparent?: boolean; dstW?: number; dstH?: number; seq?: number; members?: string[]; depth?: number; targets?: { width: number; height: number; format: number }[]; memberTarget?: { [id: string]: number }; memberFormats?: { [id: string]: number }; memberSizes?: { [id: string]: { width: number; height: number } }; cpuTargets?: boolean; rtmpMembers?: { [id: string]: { width: number; height: number } }; bmdMembers?: { [id: string]: { width: number; height: number; format: number; framerate: number } }; webrtcMembers?: { [id: string]: { width: number; height: number } }; presentMembers?: { [id: string]: { width: number; height: number } }; convertCheck?: boolean; stageStream?: { width: number; height: number; quality: number; intervalMs: number } | null; serverStream?: { width: number; height: number; intervalMs: number } | null; thumbStream?: { width: number; height: number; quality: number } | null }) {
+async function captureAndSend(id: string, source: any, opts: { pipe?: number; size: { width: number; height: number }; ratio: number; framerate: number; memberFramerates?: { [id: string]: number }; format: number; mainFormat?: number; transparent?: boolean; dstW?: number; dstH?: number; seq?: number; members?: string[]; depth?: number; targets?: { width: number; height: number; format: number }[]; memberTarget?: { [id: string]: number }; memberFormats?: { [id: string]: number }; memberSizes?: { [id: string]: { width: number; height: number } }; cpuTargets?: boolean; rtmpMembers?: { [id: string]: { width: number; height: number; format?: number } }; bmdMembers?: { [id: string]: { width: number; height: number; format: number; framerate: number } }; webrtcMembers?: { [id: string]: { width: number; height: number } }; presentMembers?: { [id: string]: { width: number; height: number } }; convertCheck?: boolean; stageStream?: { width: number; height: number; quality: number; intervalMs: number } | null; serverStream?: { width: number; height: number; intervalMs: number } | null; thumbStream?: { width: number; height: number; quality: number } | null }) {
     // seq identifies this capture; slotted keys keep concurrent readbacks in separate pool entries
     const seq = opts.seq ?? 0
     const senderData = SENDERS[id]
@@ -992,7 +992,8 @@ async function captureAndSend(id: string, source: any, opts: { pipe?: number; si
         // re-check isRunning() after the async readback in case rtmpUpdate arrived while readback was in flight
         for (const m of Object.keys(opts.rtmpMembers || {}).filter((id) => RtmpStreamer.isRunning(id))) {
             const want = opts.rtmpMembers![m]
-            const ti = targetBufs.findIndex((t) => t.width === want.width && t.height === want.height && (t.format === 4 || t.format === 0))
+            // exact format when main asked for one (4:4:4 needs BGRA); older callers accept either
+            const ti = targetBufs.findIndex((t) => t.width === want.width && t.height === want.height && (want.format !== undefined ? t.format === want.format : t.format === 4 || t.format === 0))
             const b = ti >= 0 ? targetBufs[ti] : main.format === 0 && main.width === want.width && main.height === want.height ? main : null
             if (!b) continue
             const pb = b.pbuf
@@ -1332,7 +1333,7 @@ export function runSenderWorker(adapters: SenderAdapter[]) {
                 break
             case "rtmpUpdate":
                 rtmpStopWatch.add(msg.outputId)
-                RtmpStreamer.update(msg.outputId, msg.config, msg.destinations, { ffmpegPath: msg.ffmpegPath, encoderId: msg.encoderId })
+                RtmpStreamer.update(msg.outputId, msg.config, msg.destinations, { ffmpegPath: msg.ffmpegPath, encoderId: msg.encoderId, srtSupported: msg.srtSupported })
                 if (RtmpStreamer.isRunning(msg.outputId)) port.postMessage({ type: "rtmpReady", outputId: msg.outputId })
                 break
             case "rtmpStop":

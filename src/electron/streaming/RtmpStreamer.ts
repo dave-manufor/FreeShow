@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from "child_process"
-import type { RtmpDestination, RtmpDestinationState, RtmpStatus, StreamStats } from "../../types/Output"
-import { buildEncoderCommand, buildFileRelayCommand, buildRelayCommand, getProfile, SAMPLE_RATE, type EncoderId } from "./encoderProfiles"
+import type { ChromaMode, RateControl, RtmpDestination, RtmpDestinationState, RtmpStatus, StreamStats } from "../../types/Output"
+import { buildSrtUrl, destinationProtocol, redactUrl, validateSrtDestination } from "../../types/StreamProtocols"
+import { buildDestinationUrl, buildEncoderCommand, buildFileRelayCommand, buildRelayCommand, buildSrtRelayCommand, getProfile, SAMPLE_RATE, type EncoderId } from "./encoderProfiles"
 
-// RTMP engine for the capture worker thread: no Electron imports, ffmpeg and encoder are resolved by the host
-export type RtmpResolved = { ffmpegPath: string; encoderId: EncoderId }
+// RTMP/SRT engine for the capture worker thread: no Electron imports, ffmpeg and encoder are resolved by the host
+/** srtSupported: whether this ffmpeg build has the srt output protocol (undefined = unknown, try anyway) */
+export type RtmpResolved = { ffmpegPath: string; encoderId: EncoderId; srtSupported?: boolean }
 type Resolvers = { resolveFfmpegPath: () => Promise<string | null>; resolveEncoder: (preference?: string) => Promise<EncoderId> }
 let resolvers: Resolvers | null = null
 export function setRtmpResolvers(r: Resolvers) {
@@ -39,8 +41,13 @@ function getRelayBufferCap(bitrateKbps: number): number {
 }
 
 const RELAY_LIVE_AFTER_MS = 2000
+// ffmpeg's SRT caller gives up connecting after 3 s (libsrt connect_timeout default), so only call it live after that
+const SRT_RELAY_LIVE_AFTER_MS = 4000
 const BACKOFF_START_MS = 1000
 const BACKOFF_MAX_MS = 15000
+// an SRT receiver on the LAN (vMix/OBS input) that opens late should be picked up quickly; a connect attempt is cheap
+const SRT_BACKOFF_MAX_MS = 3000
+const SRT_UNSUPPORTED_REASON = "This FFmpeg build has no SRT support. Install FFmpeg with SRT (e.g. brew install ffmpeg on macOS) and restart FreeShow."
 /**
  * How long a process must survive before a failure is treated as transient and the backoff penalty
  * is forgiven. This is deliberately far longer than the "live" threshold: a rejected stream key or
@@ -74,6 +81,8 @@ interface RelayInstance {
     restartTimer?: NodeJS.Timeout
     liveTimer?: NodeJS.Timeout
     stopped: boolean
+    /** why this destination cannot run at all (ffmpeg without SRT, invalid SRT address); never spawned while set */
+    blocked?: string
 }
 
 interface StreamInstance {
@@ -81,6 +90,7 @@ interface StreamInstance {
     config: StreamConfig
     encoderId: EncoderId
     ffmpegPath: string
+    srtSupported?: boolean
     encoder: ChildProcess | null
     flv: FlvFramer
     /** actual size of the raw frames, learned from the first captured frame */
@@ -120,7 +130,8 @@ export interface StreamConfig {
     height: number
     fps: number
     bitrate: number
-    rateControl?: "cbr" | "vbr"
+    rateControl?: RateControl
+    chroma?: ChromaMode
     enableAudio: boolean
     /** "auto", an explicit encoder id, or undefined */
     encoder?: string
@@ -165,6 +176,7 @@ export class RtmpStreamer {
             return
         }
 
+        if (resolved && resolved.srtSupported !== undefined) streamer.srtSupported = resolved.srtSupported
         this.syncDestinations(outputId, destinations)
     }
 
@@ -196,6 +208,7 @@ export class RtmpStreamer {
                 config,
                 encoderId,
                 ffmpegPath,
+                srtSupported: resolved?.srtSupported,
                 encoder: null,
                 flv: new FlvFramer(),
                 inputSize: null,
@@ -284,6 +297,7 @@ export class RtmpStreamer {
             fps: config.fps,
             bitrate: config.bitrate,
             rateControl: config.rateControl,
+            chroma: config.chroma,
             enableAudio: config.enableAudio,
             sampleRate: streamer.sampleRate || SAMPLE_RATE,
             inputPixelFormat: streamer.inputPixFmt || "bgra"
@@ -493,7 +507,7 @@ export class RtmpStreamer {
 
         for (const [id, relay] of streamer.relays) {
             const next = wanted.get(id)
-            if (!next || buildDestinationUrl(next) !== buildDestinationUrl(relay.destination)) {
+            if (!next || relayTarget(next) !== relayTarget(relay.destination) || blockedReason(streamer, next) !== relay.blocked) {
                 this.stopRelay(relay)
                 streamer.relays.delete(id)
             }
@@ -501,9 +515,11 @@ export class RtmpStreamer {
 
         for (const [id, destination] of wanted) {
             if (streamer.relays.has(id)) continue
-            const relay: RelayInstance = { destination, process: null, state: "idle", startedAt: 0, backoffMs: BACKOFF_START_MS, stopped: false, restarts: 0 }
+            const blocked = blockedReason(streamer, destination)
+            const relay: RelayInstance = { destination, process: null, state: blocked ? "error" : "idle", error: blocked, blocked, startedAt: 0, backoffMs: BACKOFF_START_MS, stopped: false, restarts: 0 }
             streamer.relays.set(id, relay)
-            if (streamer.encoder) this.spawnRelay(streamer, relay)
+            if (blocked) console.warn(`[RtmpStreamer] Destination "${relayLabel(destination)}" not started: ${blocked}`)
+            else if (streamer.encoder) this.spawnRelay(streamer, relay)
         }
 
         if (!streamer.relays.size) {
@@ -512,15 +528,19 @@ export class RtmpStreamer {
             return
         }
 
+        // only blocked destinations remain: keep their error visible but stop encoding (respawns once one is usable)
+        if (streamer.encoder && ![...streamer.relays.values()].some((r) => !r.blocked)) this.stopEncoder(streamer)
+
         this.pushStatus(outputId)
     }
 
     private static spawnRelay(streamer: StreamInstance, relay: RelayInstance) {
-        if (relay.stopped || relay.process) return
+        if (relay.stopped || relay.process || relay.blocked) return
 
+        const protocol = destinationProtocol(relay.destination)
         let child: ChildProcess
         try {
-            const args = relay.destination.file ? buildFileRelayCommand(nextFilePart(relay)) : buildRelayCommand(buildDestinationUrl(relay.destination))
+            const args = protocol === "file" ? buildFileRelayCommand(nextFilePart(relay)) : protocol === "srt" ? buildSrtRelayCommand(buildSrtUrl(relay.destination)) : buildRelayCommand(buildDestinationUrl(relay.destination))
             child = spawn(streamer.ffmpegPath, args, {
                 stdio: ["pipe", "ignore", "pipe"],
                 windowsHide: true
@@ -543,16 +563,19 @@ export class RtmpStreamer {
             if (!message) return
             // kept separate from relay.error: ffmpeg emits warnings routinely on a healthy relay,
             // and surfacing those as a destination error would leave a red notice under a live dot
-            relay.lastStderr = message.split("\n").pop()!.slice(0, 200)
-            console.warn(`[RtmpStreamer:relay ${relay.destination.url}] ${message}`)
+            relay.lastStderr = redactUrl(message.split("\n").pop()!.slice(0, 200))
+            console.warn(`[RtmpStreamer:relay ${relayLabel(relay.destination)}] ${redactUrl(message)}`)
         })
 
         // a file relay is "live" once its first keyframe is written (in the FLV write loop), not after a delay
-        if (!relay.destination.file) {
-            relay.liveTimer = setTimeout(() => {
-                if (relay.process !== child || relay.stopped) return
-                this.setRelayState(streamer, relay, "live")
-            }, RELAY_LIVE_AFTER_MS)
+        if (protocol !== "file") {
+            relay.liveTimer = setTimeout(
+                () => {
+                    if (relay.process !== child || relay.stopped) return
+                    this.setRelayState(streamer, relay, "live")
+                },
+                protocol === "srt" ? SRT_RELAY_LIVE_AFTER_MS : RELAY_LIVE_AFTER_MS
+            )
         }
 
         // spawn failures surface asynchronously and emit no "exit", so this must schedule its own retry
@@ -560,7 +583,7 @@ export class RtmpStreamer {
             if (relay.process !== child) return
             this.clearRelayProcess(relay)
             if (relay.stopped || !this.streamers.has(streamer.outputId)) return
-            console.error(`[RtmpStreamer] Relay "${relay.destination.url}" failed to start:`, err.message)
+            console.error(`[RtmpStreamer] Relay "${relayLabel(relay.destination)}" failed to start:`, err.message)
             this.noteRelayIssue(relay, err.message)
             this.setRelayState(streamer, relay, "error", err.message)
             this.scheduleRelayRestart(streamer, relay)
@@ -576,7 +599,7 @@ export class RtmpStreamer {
             // several seconds to fail, which is longer than the "live" threshold
             if (uptime >= STABLE_AFTER_MS) relay.backoffMs = BACKOFF_START_MS
 
-            console.log(`[RtmpStreamer] Relay "${relay.destination.url}" exited (code ${code}, up ${Math.round(uptime / 1000)}s), reconnecting...`)
+            console.log(`[RtmpStreamer] Relay "${relayLabel(relay.destination)}" exited (code ${code}, up ${Math.round(uptime / 1000)}s), reconnecting...`)
             this.noteRelayIssue(relay, relay.lastStderr || `Connection dropped (exit ${code})`)
             this.setRelayState(streamer, relay, "reconnecting", relay.lastStderr)
             this.scheduleRelayRestart(streamer, relay)
@@ -600,8 +623,9 @@ export class RtmpStreamer {
 
     private static scheduleRelayRestart(streamer: StreamInstance, relay: RelayInstance) {
         if (relay.stopped || relay.restartTimer) return
-        const delay = relay.backoffMs
-        relay.backoffMs = Math.min(relay.backoffMs * 2, BACKOFF_MAX_MS)
+        const cap = destinationProtocol(relay.destination) === "srt" ? SRT_BACKOFF_MAX_MS : BACKOFF_MAX_MS
+        const delay = Math.min(relay.backoffMs, cap)
+        relay.backoffMs = Math.min(relay.backoffMs * 2, cap)
         relay.restartTimer = setTimeout(() => {
             relay.restartTimer = undefined
             if (!this.streamers.has(streamer.outputId) || relay.stopped) return
@@ -622,6 +646,8 @@ export class RtmpStreamer {
 
     /** Reconnect one relay without touching the encoder or the other destinations. */
     private static restartRelay(streamer: StreamInstance, relay: RelayInstance, reason: string, { resetBackoff = false } = {}) {
+        // a destination that cannot run keeps showing why, rather than a "reconnecting" that never happens
+        if (relay.blocked) return
         const child = relay.process
         this.clearRelayProcess(relay)
         killGracefully(child)
@@ -647,7 +673,7 @@ export class RtmpStreamer {
             // dropping chunks would corrupt the bitstream, so a destination that cannot keep up is
             // restarted instead; flv resyncs on the next keyframe
             if (stdin.writableLength > bufferCap) {
-                console.warn(`[RtmpStreamer] Destination "${relay.destination.url}" is too slow (buffered ${stdin.writableLength} bytes > cap ${bufferCap}), restarting relay`)
+                console.warn(`[RtmpStreamer] Destination "${relayLabel(relay.destination)}" is too slow (buffered ${stdin.writableLength} bytes > cap ${bufferCap}), restarting relay`)
                 this.restartRelay(streamer, relay, "Destination could not keep up")
                 continue
             }
@@ -699,6 +725,8 @@ export class RtmpStreamer {
         if (!streamer.encoder) {
             // an encoder restart is already scheduled; do not race it
             if (streamer.encoderRestartTimer) return
+            // every destination is blocked (e.g. no SRT in this ffmpeg): encoding would only burn CPU
+            if (![...streamer.relays.values()].some((r) => !r.blocked)) return
 
             streamer.inputPixFmt = pixFmt
             this.spawnEncoder(streamer, size)
@@ -839,7 +867,7 @@ class FlvFramer {
 
 /** Destination changes are relay-only; anything here means the encoder has to be respawned. */
 function configRequiresRestart(prev: StreamConfig, next: StreamConfig): boolean {
-    return prev.width !== next.width || prev.height !== next.height || prev.fps !== next.fps || prev.bitrate !== next.bitrate || prev.enableAudio !== next.enableAudio || prev.encoder !== next.encoder || prev.rateControl !== next.rateControl
+    return prev.width !== next.width || prev.height !== next.height || prev.fps !== next.fps || prev.bitrate !== next.bitrate || prev.enableAudio !== next.enableAudio || prev.encoder !== next.encoder || prev.rateControl !== next.rateControl || (prev.chroma || "420") !== (next.chroma || "420")
 }
 
 // each recording relay restart writes a new part file so it does not overwrite the recording
@@ -852,10 +880,23 @@ function nextFilePart(relay: RelayInstance): string {
     return `${base}_part${relay.fileParts}${ext}`
 }
 
-function buildDestinationUrl(destination: { url: string; key: string }): string {
-    // remove trailing slashes
-    const url = destination.url.replace(/\/+$/, "")
-    return destination.key ? `${url}/${destination.key}` : url
+/** Where a relay sends to; a change here means the relay has to reconnect. */
+function relayTarget(destination: RtmpDestination): string {
+    const protocol = destinationProtocol(destination)
+    if (protocol === "file") return destination.url
+    if (protocol === "srt") return buildSrtUrl(destination)
+    return buildDestinationUrl(destination)
+}
+
+function blockedReason(streamer: StreamInstance, destination: RtmpDestination): string | undefined {
+    if (destinationProtocol(destination) !== "srt") return undefined
+    if (streamer.srtSupported === false) return SRT_UNSUPPORTED_REASON
+    return validateSrtDestination(destination) || undefined
+}
+
+/** Log label for a destination: never contains a stream key, passphrase or stream id. */
+function relayLabel(destination: RtmpDestination): string {
+    return redactUrl(destination.url)
 }
 
 /** Close stdin and give the process time to flush/finalize containers before SIGTERM */

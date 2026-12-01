@@ -4,7 +4,8 @@
     import { BLACKMAGIC, NDI, OMT, OUTPUT } from "../../../../types/Channels"
     import { Main } from "../../../../types/IPC/Main"
     import type { Option } from "../../../../types/Main"
-    import type { Output, RtmpDestination } from "../../../../types/Output"
+    import type { Output, RtmpDestination, SrtOptions } from "../../../../types/Output"
+    import { activeSrtDestinations, clampSrtLatency, isSrtDestination, SRT_DEFAULT_LATENCY_MS, SRT_MAX_LATENCY_MS, SRT_MIN_LATENCY_MS, validateSrtDestination } from "../../../../types/StreamProtocols"
     import { AudioAnalyser } from "../../../audio/audioAnalyser"
     import { requestMain } from "../../../IPC/main"
     import { activePage, activePopup, activeStage, activeStyle, alertMessage, currentOutputSettings, ndiData, omtData, os, outputDisplay, outputs, rtmpStatus, saved, settingsTab, stageShows, styles, toggleOutputEnabled } from "../../../stores"
@@ -20,6 +21,7 @@
     import MaterialButton from "../../inputs/MaterialButton.svelte"
     import MaterialCheckbox from "../../inputs/MaterialCheckbox.svelte"
     import MaterialDropdown from "../../inputs/MaterialDropdown.svelte"
+    import MaterialNumberInput from "../../inputs/MaterialNumberInput.svelte"
     import MaterialPopupButton from "../../inputs/MaterialPopupButton.svelte"
     import MaterialTextInput from "../../inputs/MaterialTextInput.svelte"
     import MaterialToggleSwitch from "../../inputs/MaterialToggleSwitch.svelte"
@@ -187,6 +189,7 @@
 
     function extractPlatformName(urlString: string | undefined): string | null {
         if (!urlString) return null
+        if (/^srt:\/\//i.test(urlString.trim())) return "SRT"
         try {
             const normalizedUrl = urlString.replace(/^rtmp(s)?:\/\//i, "http$1://")
             const parsedUrl = new URL(normalizedUrl)
@@ -219,8 +222,34 @@
 
     const rateControlOptions = [
         { value: "cbr", label: "CBR", data: "Constant Bitrate" },
-        { value: "vbr", label: "VBR", data: "Variable Bitrate" }
+        { value: "vbr", label: "VBR", data: "Variable Bitrate" },
+        // still slides cost almost nothing; bursts on changes stay under the bitrate (x264/NVENC, VBR on other encoders)
+        { value: "quality", label: "Quality", data: "Capped quality, for SRT" }
     ]
+
+    // SRT / keying
+
+    function updateSrt(destination: RtmpDestination, key: keyof SrtOptions, value: any) {
+        const srt: SrtOptions = { ...(destination.srt || {}), [key]: key === "latencyMs" ? clampSrtLatency(value) : value || undefined }
+        updateDestination(destination.id, "srt", srt)
+    }
+
+    const KEY_COLORS = [
+        { value: "#FF00FF", label: "Magenta" },
+        { value: "#00FF00", label: "Green" }
+    ]
+    // a style shared with another output (e.g. the projector) must not be repainted in a key colour
+    $: styleShared = !!styleId && Object.entries($outputs).some(([id, o]) => id !== currentOutput?.id && !o.stageOutput && o.style === styleId)
+    function applyKeyBackground(color: string) {
+        if (!currentOutput?.id || !styleId || styleShared || !$styles[styleId]) return
+        styles.update((a) => {
+            a[styleId].background = color
+            return a
+        })
+        // H.264 has no alpha: transparent areas would arrive black instead of the key colour
+        if (currentOutput.transparent) updateOutput("transparent", false)
+        saved.set(false)
+    }
 
     // RTMP destinations
 
@@ -495,7 +524,7 @@
 {/if}
 
 {#if currentOutput?.rtmp}
-    <Title label="RTMP" icon="broadcast" />
+    <Title label="Stream (SRT / RTMP)" icon="broadcast" />
 
     {#if currentOutput.invisible && !currentOutput.blackmagic}
         <MaterialPopupButton label="edit.size" value={outputLabel} name={outputLabel} icon="resize" popupId="change_output_values" />
@@ -514,9 +543,28 @@
         <!-- <MaterialButton variant="outlined" icon="refresh" title="Re-detect encoders" disabled={detectingEncoders} on:click={() => loadEncoders(true)} /> -->
     </InputRow>
 
+    <!-- chroma keying: H.264 has no alpha, so overlays go out on a solid key colour and are keyed in vMix/OBS -->
+    <InputRow>
+        <MaterialToggleSwitch label="Keying quality (4:4:4)" checked={currentOutput.rtmpData?.chroma === "444"} defaultValue={false} on:change={(e) => updateRtmpData(e.detail ? "444" : "420", "chroma")} />
+    </InputRow>
+    {#if currentOutput.rtmpData?.chroma === "444"}
+        <p class="hint">Full colour resolution, so keyed text edges stay clean. Encodes in software (x264) unless an NVIDIA GPU supports 4:4:4, which costs more CPU. The receiver must decode H.264 4:4:4 (OBS, vMix and FFmpeg do in software).</p>
+    {/if}
+    <InputRow>
+        {#each KEY_COLORS as keyColor}
+            <MaterialButton variant="outlined" disabled={!styleId || styleShared} title={!styleId ? "Choose a style for this output first" : styleShared ? "This output's style is used by other outputs: give it its own style first" : `Sets this output's style background to ${keyColor.value} and turns off transparency`} on:click={() => applyKeyBackground(keyColor.value)}>
+                <span class="key-swatch" style="background: {keyColor.value};"></span>
+                {keyColor.label} key background
+            </MaterialButton>
+        {/each}
+    </InputRow>
+    <p class="hint">For keyed overlays: solid boxes and hard shadows key cleanly, soft or semi-transparent shadows leave a halo of the key colour.</p>
+
     <div class="destinations">
         {#each currentOutput.rtmpData?.destinations || [] as destination (destination.id)}
             {@const status = $rtmpStatus[currentOutput?.id || ""]?.[destination.id]}
+            {@const srt = isSrtDestination(destination)}
+            {@const srtProblem = srt ? validateSrtDestination(destination) : null}
 
             <div class="destination">
                 <div style="display: flex;align-items: center;gap: 10px;padding-bottom: 4px;text-transform: uppercase;">
@@ -533,8 +581,18 @@
                     </InputRow>
                 {/if}
 
-                <MaterialTextInput label="Stream URL" value={destination.url} placeholder="e.g. rtmp://a.rtmp.youtube.com/live2" disabled={currentOutput.rtmpData?.streaming} on:change={(e) => updateDestination(destination.id, "url", e.detail)} pasteBtn />
-                <MaterialTextInput label="Stream key" value={destination.key} type="password" disabled={currentOutput.rtmpData?.streaming} on:change={(e) => updateDestination(destination.id, "key", e.detail)} pasteBtn />
+                <!-- an SRT destination reconnects on its own, so it can be edited while live -->
+                <MaterialTextInput label="Stream URL" value={destination.url} placeholder="e.g. srt://192.168.1.20:9000 or rtmp://a.rtmp.youtube.com/live2" disabled={!srt && currentOutput.rtmpData?.streaming} on:change={(e) => updateDestination(destination.id, "url", e.detail)} pasteBtn />
+                {#if srt}
+                    <MaterialNumberInput label="SRT latency (ms)" value={destination.srt?.latencyMs ?? SRT_DEFAULT_LATENCY_MS} defaultValue={SRT_DEFAULT_LATENCY_MS} min={SRT_MIN_LATENCY_MS} max={SRT_MAX_LATENCY_MS} step={10} on:change={(e) => updateSrt(destination, "latencyMs", e.detail)} />
+                    <MaterialTextInput label="Stream ID (optional)" value={destination.srt?.streamId || ""} on:change={(e) => updateSrt(destination, "streamId", e.detail)} />
+                    <MaterialTextInput label="Passphrase (optional)" value={destination.srt?.passphrase || ""} type="password" on:change={(e) => updateSrt(destination, "passphrase", e.detail)} pasteBtn />
+                    {#if srtProblem}
+                        <div class="destination-error">{srtProblem}</div>
+                    {/if}
+                {:else}
+                    <MaterialTextInput label="Stream key" value={destination.key} type="password" disabled={currentOutput.rtmpData?.streaming} on:change={(e) => updateDestination(destination.id, "key", e.detail)} pasteBtn />
+                {/if}
 
                 <!-- kept visible after recovery: a destination that reconnects repeatedly still looks
                      "live" between drops, so the count is the only signal that it is struggling -->
@@ -554,6 +612,10 @@
         </MaterialButton>
     </div>
 
+    {#if activeSrtDestinations(currentOutput.rtmpData).length}
+        <p class="hint">SRT destinations are live whenever this output is on, like NDI. Set up the receiver as an SRT listener (vMix: SRT input, Listener; OBS: Media Source with srt://0.0.0.0:PORT?mode=listener).</p>
+    {/if}
+
     {#if currentOutput?.enabled && hasStreamableDestination(currentOutput.rtmpData)}
         <div style="padding: 10px 0;">
             <MaterialButton variant="outlined" icon={currentOutput.rtmpData?.streaming ? "stop" : "record"} style="width: 100%; justify-content: center; {currentOutput.rtmpData?.streaming ? 'background: #b60707 !important;' : ''}" on:click={() => (currentOutput?.rtmpData?.streaming ? stopRtmpStreaming(currentOutput.id, true) : startRtmpStreaming(currentOutput?.id))} white>
@@ -568,6 +630,14 @@
         padding: 0 10px 10px;
         font-size: 0.8em;
         opacity: 0.5;
+    }
+
+    .key-swatch {
+        display: inline-block;
+        width: 0.9em;
+        height: 0.9em;
+        border-radius: 2px;
+        border: 1px solid var(--primary-lighter);
     }
 
     /* Stream destinations */

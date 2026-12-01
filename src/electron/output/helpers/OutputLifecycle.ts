@@ -2,6 +2,7 @@ import { BrowserWindow, screen, type BrowserWindowConstructorOptions, type Recta
 import { OUTPUT_CONSOLE, getMainWindow, hardwareAccelerationDisabled, isMac, loadWindowContent, toApp } from "../.."
 import { OUTPUT, STARTUP } from "../../../types/Channels"
 import type { Output } from "../../../types/Output"
+import { isEncodeActive } from "../../../types/StreamProtocols"
 import { BlackmagicBridge as BlackmagicSender } from "../../blackmagic/BlackmagicBridge"
 import { initializeSender } from "../../blackmagic/bmdTalk"
 import { CaptureHelper } from "../../capture/CaptureHelper"
@@ -119,7 +120,7 @@ export class OutputLifecycle {
         const outputWindow = this.createOutputWindow({ ...renderBounds, alwaysOnTop: output.alwaysOnTop !== false, backgroundColor: output.transparent ? "#00000000" : "#000000" }, id, output.name, output)
         // const previewWindow = this.createPreviewWindow({ ...output.bounds, backgroundColor: "#000000" })
 
-        OutputHelper.setOutput(id, { window: outputWindow, osr: this.isOsrOutput(output), invisible: output.invisible, boundsLocked: output.boundsLocked, screen: output.screen, intendedBounds: resolvedBounds, sendSize, transparent: output.transparent, webrtcData: output.webrtcData, rtmpData: output.rtmpData })
+        OutputHelper.setOutput(id, { window: outputWindow, osr: this.isOsrOutput(output), invisible: output.invisible, boundsLocked: output.boundsLocked, screen: output.screen, intendedBounds: resolvedBounds, sendSize, transparent: output.transparent, webrtcData: output.webrtcData, rtmp: !!output.rtmp, rtmpData: output.rtmpData })
         // OutputHelper.setOutput(id, { window: outputWindow, previewWindow: previewWindow })
         OutputHelper.Bounds.updateBounds({ id: output.id!, bounds: resolvedBounds })
         this.updateWindowConstraints(id)
@@ -136,7 +137,7 @@ export class OutputLifecycle {
 
             const currentOutput = OutputHelper.getOutput(id)
             if (!CaptureHelper.Lifecycle || !currentOutput || currentOutput.window !== outputWindow) return // window closed or replaced before timeout finished
-            CaptureHelper.Lifecycle.startCapture(id, { ndi: output.ndi || false, omt: output.omt || false, blackmagic: !!output.blackmagic, webrtc: !!currentOutput.webrtcData?.streaming, rtmp: !!currentOutput.rtmpData?.streaming })
+            CaptureHelper.Lifecycle.startCapture(id, { ndi: output.ndi || false, omt: output.omt || false, blackmagic: !!output.blackmagic, webrtc: !!currentOutput.webrtcData?.streaming, rtmp: isEncodeActive(currentOutput.rtmp, currentOutput.rtmpData) })
         }, 1200)
 
         // NDI
@@ -1085,13 +1086,15 @@ export class OutputLifecycle {
                 if (idx < 0) idx = targets.push({ width: sz.width, height: sz.height, format: f }) - 1
                 memberTarget[m] = idx
             }
-            // members streaming RTMP: the worker feeds ffmpeg a BGRA frame at exactly the broadcast size
-            const rtmpMembers: { [m: string]: { width: number; height: number } } = {}
+            // members streaming RTMP/SRT: the worker feeds ffmpeg a frame at exactly the broadcast size, I420 from
+            // the GPU (smallest pipe write), or BGRA for 4:4:4 since I420 has already thrown the colour detail away
+            const rtmpMembers: { [m: string]: { width: number; height: number; format: number } } = {}
             for (const m of members) {
                 const cfg = RtmpBridge.runningConfig(m)
                 if (!cfg) continue
-                rtmpMembers[m] = { width: cfg.width, height: cfg.height }
-                if (!targets.some((t) => t.width === cfg.width && t.height === cfg.height && t.format === 4)) targets.push({ width: cfg.width, height: cfg.height, format: 4 })
+                const format = cfg.chroma === "444" ? 0 : 4
+                rtmpMembers[m] = { width: cfg.width, height: cfg.height, format }
+                if (!targets.some((t) => t.width === cfg.width && t.height === cfg.height && t.format === format)) targets.push({ width: cfg.width, height: cfg.height, format })
             }
             // members on a Blackmagic device: a frame at the card's mode, UYVY when the card takes it raw
             const bmdMembers: { [m: string]: { width: number; height: number; format: number; framerate: number } } = {}

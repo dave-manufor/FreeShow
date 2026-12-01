@@ -4,6 +4,7 @@ import { CaptureHelper } from "../../capture/CaptureHelper"
 import type { Output as OutputWindow } from "../Output"
 import { OutputHelper } from "../OutputHelper"
 import type { Output } from "../../../types/Output"
+import { isEncodeActive } from "../../../types/StreamProtocols"
 import { setOutputAlwaysOnTop } from "./OutputAlwaysOnTop"
 
 // SET_VALUE handles only values that can change on a LIVE window. Keys that affect window creation
@@ -25,7 +26,7 @@ const setValues = {
     },
     rtmpData: (value: any, _window: BrowserWindow, id: string, output: OutputWindow) => {
         output.rtmpData = value
-        CaptureHelper.Lifecycle.startCapture(id, { rtmp: !!value?.streaming })
+        CaptureHelper.Lifecycle.startCapture(id, { rtmp: isEncodeActive(output.rtmp, value) })
     },
     capture: (data: { key: string; value: boolean }, _window: BrowserWindow, id: string) => {
         CaptureHelper.Lifecycle.startCapture(id, { [data.key]: data.value })

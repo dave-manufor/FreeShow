@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { buildEncoderCommand, buildRelayCommand, buildTestEncodeCommand, buildVideoFilter, ENCODER_IDS, getProfile, isSupportedOnPlatform, parseAvailableEncoders, type EncoderId } from "./encoderProfiles"
+import { buildDestinationUrl, buildEncoderCommand, buildRelayCommand, buildSrtRelayCommand, buildTestEncodeCommand, buildVideoFilter, ENCODER_IDS, getProfile, isSupportedOnPlatform, parseAvailableEncoders, parseAvailableProtocols, type EncoderId } from "./encoderProfiles"
 
 // real `ffmpeg -hide_banner -encoders` excerpts
 const MACOS_SYSTEM_BUILD = `
@@ -196,6 +196,127 @@ describe("explicit RTMP rate control", () => {
         expect(arg(args, "-b:v")).toBe("4000k")
         expect(arg(args, "-maxrate")).toBe("6000k")
         expect(arg(args, "-bufsize")).toBe("6000k")
+    })
+})
+
+describe("no B-frames", () => {
+    // a B-frame holds the picture back until a later frame is encoded: latency on a live overlay
+    it.each(ENCODER_IDS)("%s is told -bf 0", (encoderId) => {
+        for (const rateControl of ["cbr", "vbr", "quality"] as const) {
+            expect(arg(buildEncoderCommand({ ...baseOptions, encoderId, rateControl }), "-bf")).toBe("0")
+        }
+    })
+})
+
+describe("capped quality rate control", () => {
+    it("uses CRF under a VBV cap on x264", () => {
+        const args = buildEncoderCommand({ ...baseOptions, rateControl: "quality", bitrate: 8000 })
+        expect(arg(args, "-crf")).toBe("20")
+        expect(arg(args, "-maxrate")).toBe("8000k")
+        expect(arg(args, "-bufsize")).toBe("8000k")
+        expect(args).not.toContain("-b:v")
+    })
+
+    it("uses constant quality VBR on nvenc", () => {
+        const args = buildEncoderCommand({ ...baseOptions, encoderId: "nvenc", rateControl: "quality", bitrate: 8000 })
+        expect(arg(args, "-rc")).toBe("vbr")
+        expect(arg(args, "-cq")).toBe("21")
+        expect(arg(args, "-b:v")).toBe("0")
+        expect(arg(args, "-maxrate")).toBe("8000k")
+    })
+
+    it.each([
+        ["videotoolbox", null, null],
+        ["qsv", null, null],
+        ["amf", "-rc", "vbr_peak"],
+        ["vaapi", "-rc_mode", "VBR"]
+    ] as const)("falls back to VBR on %s, whose quality option is unverified", (encoderId, flag, value) => {
+        const args = buildEncoderCommand({ ...baseOptions, encoderId, rateControl: "quality" })
+        if (flag) expect(arg(args, flag)).toBe(value)
+        expect(arg(args, "-b:v")).toBe("4000k")
+        expect(arg(args, "-maxrate")).toBe("6000k")
+        expect(args).not.toContain("-crf")
+    })
+})
+
+describe("4:4:4 chroma", () => {
+    it("encodes yuv444p with the high444 profile on x264", () => {
+        const args = buildEncoderCommand({ ...baseOptions, chroma: "444" })
+        expect(arg(args, "-vf")).toContain("format=yuv444p")
+        expect(arg(args, "-profile:v")).toBe("high444")
+    })
+
+    it("uses high444p on nvenc", () => {
+        const args = buildEncoderCommand({ ...baseOptions, encoderId: "nvenc", chroma: "444" })
+        expect(arg(args, "-vf")).toContain("format=yuv444p")
+        expect(arg(args, "-profile:v")).toBe("high444p")
+    })
+
+    it("stays 4:2:0 on encoders without 4:4:4 (the bridge swaps to x264 before that happens)", () => {
+        const args = buildEncoderCommand({ ...baseOptions, encoderId: "videotoolbox", chroma: "444" })
+        expect(arg(args, "-vf")).toContain("format=nv12")
+        expect(arg(args, "-profile:v")).toBe("high")
+    })
+
+    it("keeps 4:2:0 by default", () => {
+        const args = buildEncoderCommand(baseOptions)
+        expect(arg(args, "-vf")).toContain("format=yuv420p")
+        expect(arg(args, "-profile:v")).toBe("high")
+    })
+
+    it("test-encodes 4:4:4 for the capability probe", () => {
+        expect(buildTestEncodeCommand("nvenc", "444")).toContain("high444p")
+    })
+})
+
+describe("buildSrtRelayCommand", () => {
+    const args = buildSrtRelayCommand("srt://h:1?mode=caller")
+
+    it("stream-copies the shared encode into mpegts", () => {
+        expect(arg(args, "-c")).toBe("copy")
+        expect(args).not.toContain("-c:v")
+        expect(arg(args, "-f")).toBe("flv") // input
+        expect(args.slice(args.lastIndexOf("-f"), args.lastIndexOf("-f") + 2)).toEqual(["-f", "mpegts"])
+    })
+
+    it("repeats PAT/PMT and does not buffer", () => {
+        expect(arg(args, "-mpegts_flags")).toBe("+resend_headers")
+        expect(arg(args, "-flush_packets")).toBe("1")
+        expect(arg(args, "-muxdelay")).toBe("0")
+        expect(args[args.length - 1]).toBe("srt://h:1?mode=caller")
+    })
+})
+
+describe("buildDestinationUrl", () => {
+    it("appends the RTMP stream key", () => {
+        expect(buildDestinationUrl({ url: "rtmp://a.rtmp.youtube.com/live2/", key: "KEY" })).toBe("rtmp://a.rtmp.youtube.com/live2/KEY")
+    })
+})
+
+describe("parseAvailableProtocols", () => {
+    // real `ffmpeg -hide_banner -protocols` excerpt (Homebrew ffmpeg 8.0)
+    const WITH_SRT = `Supported file protocols:
+Input:
+  file
+  srt
+  tcp
+Output:
+  file
+  rtmp
+  srt
+  tee
+`
+    it("reads the output section only", () => {
+        expect(parseAvailableProtocols(WITH_SRT)).toEqual(["file", "rtmp", "srt", "tee"])
+    })
+
+    it("does not see srt when it is input-only or missing", () => {
+        expect(parseAvailableProtocols("Input:\n  srt\nOutput:\n  file\n  rtmp\n")).not.toContain("srt")
+        expect(parseAvailableProtocols("")).toEqual([])
+    })
+
+    it("handles Windows line endings", () => {
+        expect(parseAvailableProtocols("Output:\r\n  srt\r\n")).toEqual(["srt"])
     })
 })
 

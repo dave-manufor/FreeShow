@@ -1,12 +1,14 @@
 import { uid } from "uid"
 import type { RtmpData, RtmpDestination, RtmpStatus } from "../../../types/Output"
+import { isSrtDestination } from "../../../types/StreamProtocols"
 
 export function createDestination(): RtmpDestination {
     return { id: uid(), url: "", key: "", enabled: true }
 }
 
+/** An RTMP destination the user can "go live" to. SRT destinations run on their own, so they never need the button. */
 export function hasStreamableDestination(rtmpData: RtmpData | undefined): boolean {
-    return !!rtmpData?.destinations?.some((d) => d.enabled && d.url)
+    return !!rtmpData?.destinations?.some((d) => d.enabled && d.url && !isSrtDestination(d))
 }
 
 /**

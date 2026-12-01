@@ -16,7 +16,7 @@
         { id: "ndi", name: "NDI®", icon: "ndi", tip: "IP, OBS" },
         { id: "omt", name: "OMT", icon: "omt", tip: "IP" },
         { id: "webrtc", name: "WebRTC", icon: "broadcast", tip: "WHIP, restream.io" },
-        { id: "rtmp", name: "RTMP", icon: "broadcast", tip: "YouTube, Twitch, Facebook Live" }
+        { id: "rtmp", name: "SRT / RTMP", icon: "broadcast", tip: "vMix, OBS (SRT, low bandwidth) · YouTube, Twitch (RTMP)" }
     ]
 
     let localType: string = ""

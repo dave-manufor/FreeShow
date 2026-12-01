@@ -5,7 +5,8 @@ import { SenderCapture } from "../capture/SenderCapture"
 import { sendToMain } from "../IPC/main"
 import { NdiSender } from "../ndi/NdiSender"
 import { OutputHelper } from "../output/OutputHelper"
-import { resolveEncoder } from "./encoderDetection"
+import { isSrtDestination } from "../../types/StreamProtocols"
+import { ffmpegSupportsSrt, resolveEncoder, resolveEncoderForChroma } from "./encoderDetection"
 import type { EncoderId } from "./encoderProfiles"
 import { resolveFfmpegPath } from "./ffmpegManager"
 import type { StreamConfig } from "./RtmpStreamer"
@@ -77,9 +78,11 @@ export class RtmpBridge {
             this.running.delete(outputId)
             return
         }
-        const encoderId: EncoderId = await resolveEncoder(config.encoder)
+        const encoderId: EncoderId = await resolveEncoderForChroma(await resolveEncoder(config.encoder), config.chroma)
+        const absolutePath = await this.absolutePath(ffmpegPath)
+        const srtSupported = destinations.some(isSrtDestination) ? await ffmpegSupportsSrt(absolutePath) : undefined
         if (!this.running.has(outputId)) return // stopped while resolving
-        worker.postMessage({ type: "rtmpUpdate", outputId, config, destinations, ffmpegPath: await this.absolutePath(ffmpegPath), encoderId })
+        worker.postMessage({ type: "rtmpUpdate", outputId, config, destinations, ffmpegPath: absolutePath, encoderId, srtSupported })
     }
 
     // the worker spawns with an absolute path: resolve a bare "ffmpeg" from main's PATH

@@ -125,7 +125,7 @@
                 if (networkType === "ndi") name = "NDI"
                 else if (networkType === "omt") name = "OMT"
                 else if (networkType === "webrtc") name = "WebRTC"
-                else if (networkType === "rtmp") name = "RTMP"
+                else if (networkType === "rtmp") name = "Stream"
             }
 
             outputId = addOutput(false, styleId, false, name)

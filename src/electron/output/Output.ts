@@ -15,6 +15,8 @@ export class Output {
     sendSize?: { width: number; height: number }
     transparent?: boolean
     webrtcData?: any
+    /** the output is a stream output (RTMP/SRT); SRT destinations run whenever this is on */
+    rtmp?: boolean
     rtmpData?: RtmpData
     // previewWindow: BrowserWindow
     captureOptions?: CaptureOptions

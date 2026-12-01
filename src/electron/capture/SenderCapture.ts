@@ -29,7 +29,7 @@ export type CaptureFrameOpts = {
     /** the backend cannot produce targets: derive them from the readback instead */
     cpuTargets?: boolean
     /** consumers the worker serves directly */
-    rtmpMembers?: { [id: string]: { width: number; height: number } }
+    rtmpMembers?: { [id: string]: { width: number; height: number; format?: number } }
     bmdMembers?: { [id: string]: { width: number; height: number; format: number; framerate: number } }
     webrtcMembers?: { [id: string]: { width: number; height: number } }
     presentMembers?: { [id: string]: { width: number; height: number } }

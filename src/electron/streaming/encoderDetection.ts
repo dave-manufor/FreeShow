@@ -4,13 +4,15 @@ import fs from "fs"
 import path from "path"
 import { promisify } from "util"
 import { config } from "../data/store"
-import { buildTestEncodeCommand, ENCODER_PROFILES, isSupportedOnPlatform, parseAvailableEncoders, type EncoderId } from "./encoderProfiles"
+import type { ChromaMode } from "../../types/Output"
+import { buildTestEncodeCommand, ENCODER_PROFILES, getProfile, isSupportedOnPlatform, parseAvailableEncoders, parseAvailableProtocols, type EncoderId } from "./encoderProfiles"
 import { resolveFfmpegPath } from "./ffmpegManager"
 
 const execFileAsync = promisify(execFile)
 
 const TEST_ENCODE_TIMEOUT_MS = 5000
-const CACHE_VERSION = 1
+// 2: added yuv444
+const CACHE_VERSION = 2
 
 export interface EncoderStatus {
     id: EncoderId
@@ -19,6 +21,8 @@ export interface EncoderStatus {
     available: boolean
     /** why it is unavailable, shown in the settings dropdown */
     reason?: string
+    /** a 4:4:4 test encode succeeded (always true for x264, which supports it in every build) */
+    yuv444?: boolean
 }
 
 export interface EncoderDetection {
@@ -77,9 +81,9 @@ function firstErrorLine(err: any): string {
 }
 
 /** Stage 2: a listed encoder still fails when the GPU or driver is missing, so actually encode a few frames. */
-async function testEncode(ffmpegPath: string, id: EncoderId): Promise<{ ok: true } | { ok: false; reason: string }> {
+async function testEncode(ffmpegPath: string, id: EncoderId, chroma?: ChromaMode): Promise<{ ok: true } | { ok: false; reason: string }> {
     try {
-        await execFileAsync(ffmpegPath, buildTestEncodeCommand(id), { timeout: TEST_ENCODE_TIMEOUT_MS, windowsHide: true })
+        await execFileAsync(ffmpegPath, buildTestEncodeCommand(id, chroma), { timeout: TEST_ENCODE_TIMEOUT_MS, windowsHide: true })
         return { ok: true }
     } catch (err) {
         return { ok: false, reason: firstErrorLine(err) }
@@ -110,8 +114,14 @@ async function probe(ffmpegPath: string): Promise<EncoderDetection> {
         }
 
         const result = await testEncode(ffmpegPath, profile.id)
-        if (result.ok) encoders.push({ ...base, available: true })
-        else encoders.push({ ...base, available: false, reason: result.reason })
+        if (!result.ok) {
+            encoders.push({ ...base, available: false, reason: result.reason })
+            continue
+        }
+
+        // 4:4:4 depends on the GPU generation and driver, so a hardware encoder has to prove it
+        const yuv444 = !!profile.yuv444 && (await testEncode(ffmpegPath, profile.id, "444")).ok
+        encoders.push({ ...base, available: true, yuv444 })
     }
 
     const recommended = encoders.find((e) => e.hardware && e.available)?.id || "x264"
@@ -190,4 +200,36 @@ export async function resolveEncoder(setting: string | undefined): Promise<Encod
 
     console.warn(`[encoderDetection] Encoder "${setting}" is unavailable (${match?.reason || "unknown"}), falling back to x264`)
     return "x264"
+}
+
+/**
+ * The encoder to use for a chroma mode. 4:4:4 keeps the resolved encoder only when it passed a 4:4:4 test
+ * encode; otherwise it is software x264 (higher CPU, but correct keying) instead of silently sending 4:2:0.
+ */
+export async function resolveEncoderForChroma(encoderId: EncoderId, chroma: ChromaMode | undefined): Promise<EncoderId> {
+    if (chroma !== "444" || encoderId === "x264") return encoderId
+    if (!getProfile(encoderId).yuv444) return "x264"
+
+    const detection = await detectEncoders()
+    if (detection.encoders.find((e) => e.id === encoderId)?.yuv444) return encoderId
+    console.info(`[encoderDetection] ${getProfile(encoderId).label} cannot encode 4:4:4 here, using software x264 for keying quality`)
+    return "x264"
+}
+
+// `ffmpeg -protocols` per ffmpeg path; the bundled macOS ffmpeg-static build has no libsrt (Windows/Linux do)
+const srtSupportCache = new Map<string, Promise<boolean>>()
+
+export function ffmpegSupportsSrt(ffmpegPath: string): Promise<boolean> {
+    let cached = srtSupportCache.get(ffmpegPath)
+    if (!cached) {
+        cached = execFileAsync(ffmpegPath, ["-hide_banner", "-protocols"], { timeout: TEST_ENCODE_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024 })
+            .then(({ stdout }) => parseAvailableProtocols(stdout).includes("srt"))
+            .catch((err) => {
+                console.warn("[encoderDetection] Could not list ffmpeg protocols:", err)
+                srtSupportCache.delete(ffmpegPath) // retry next time instead of caching a transient failure
+                return true // unknown: let the relay try and report its own error
+            })
+        srtSupportCache.set(ffmpegPath, cached)
+    }
+    return cached
 }

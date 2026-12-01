@@ -1,3 +1,5 @@
+import type { ChromaMode, RateControl } from "../../types/Output"
+
 export type EncoderId = "x264" | "videotoolbox" | "nvenc" | "qsv" | "amf" | "vaapi"
 
 export const SAMPLE_RATE = 48000
@@ -19,15 +21,32 @@ export interface EncoderProfile {
     preInput?: string[]
     /** filter appended after the format conversion */
     filterSuffix?: string
+    /** 4:4:4 support (full colour resolution, for chroma keying); absent: 4:2:0 only */
+    yuv444?: { pixelFormat: string; profile: string }
     /** encoder specific args, placed after -c:v <codec> */
-    args: (bitrate: number, gop: number, rateControl?: "cbr" | "vbr") => string[]
+    args: (o: EncoderArgs) => string[]
 }
 
-const rateControl = (bitrate: number, mode?: "cbr" | "vbr") => {
+export interface EncoderArgs {
+    /** kbps; in "quality" mode this is the cap */
+    bitrate: number
+    gop: number
+    mode?: RateControl
+    /** h264 profile name to request (high, or the profile's 4:4:4 one) */
+    profile: string
+}
+
+const rateControl = (bitrate: number, mode?: RateControl) => {
     const max = mode === "vbr" ? Math.round(bitrate * 1.5) : bitrate
     return ["-b:v", `${bitrate}k`, "-maxrate", `${max}k`, "-bufsize", `${max}k`]
 }
+// capped constant quality: a target quality, but never above the bitrate (VBV), so still frames cost almost nothing
+const cappedQuality = (bitrate: number) => ["-maxrate", `${bitrate}k`, "-bufsize", `${bitrate}k`]
+// encoders whose constant-quality option was not verified in the bundled ffmpeg builds treat "quality" as VBR
+const withoutQuality = (mode?: RateControl): "cbr" | "vbr" | undefined => (mode === "quality" ? "vbr" : mode)
 
+// Option names below were checked against `ffmpeg -h encoder=<codec>` (Homebrew ffmpeg 8.0) and the strings of
+// the bundled ffmpeg-static b6.1.1 Windows build (nvenc -cq). -bf is a generic codec option, so every encoder accepts it.
 export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
     x264: {
         id: "x264",
@@ -36,7 +55,8 @@ export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
         hardware: false,
         platforms: ["darwin", "win32", "linux"],
         pixelFormat: "yuv420p",
-        args: (bitrate, gop, mode) => ["-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "high", ...rateControl(bitrate, mode), "-g", `${gop}`]
+        yuv444: { pixelFormat: "yuv444p", profile: "high444" },
+        args: ({ bitrate, gop, mode, profile }) => ["-preset", "veryfast", "-tune", "zerolatency", "-profile:v", profile, "-bf", "0", ...(mode === "quality" ? ["-crf", "20", ...cappedQuality(bitrate)] : rateControl(bitrate, mode)), "-g", `${gop}`]
     },
     videotoolbox: {
         id: "videotoolbox",
@@ -47,7 +67,8 @@ export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
         pixelFormat: "nv12",
         // prio_speed minimizes latency; avoid -realtime 1 to prevent internal frame drops from pipe jitter
         // -bf 0 prevents B-frame buffering latency and DTS/PTS disorder on RTMP streams
-        args: (bitrate, gop, mode) => ["-prio_speed", "1", "-allow_sw", "1", "-bf", "0", "-profile:v", "high", ...rateControl(bitrate, mode), "-g", `${gop}`]
+        // no 4:4:4: h264_videotoolbox only accepts nv12/yuv420p
+        args: ({ bitrate, gop, mode, profile }) => ["-prio_speed", "1", "-allow_sw", "1", "-bf", "0", "-profile:v", profile, ...rateControl(bitrate, withoutQuality(mode)), "-g", `${gop}`]
     },
     nvenc: {
         id: "nvenc",
@@ -56,9 +77,11 @@ export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
         hardware: true,
         platforms: ["win32", "linux"],
         pixelFormat: "nv12",
+        // only used after a 4:4:4 test encode succeeds on this machine (encoderDetection)
+        yuv444: { pixelFormat: "yuv444p", profile: "high444p" },
         // -no-scenecut only applies with rc_lookahead > 0 and -forced-idr only with -force_key_frames,
         // neither of which are set here, so both would be silent no-ops
-        args: (bitrate, gop, mode) => ["-preset", "p4", "-tune", "ll", "-rc", mode === "vbr" ? "vbr" : "cbr", "-profile:v", "high", ...rateControl(bitrate, mode), "-g", `${gop}`]
+        args: ({ bitrate, gop, mode, profile }) => ["-preset", "p4", "-tune", "ll", ...(mode === "quality" ? ["-rc", "vbr", "-cq", "21", "-b:v", "0", ...cappedQuality(bitrate)] : ["-rc", mode === "vbr" ? "vbr" : "cbr", ...rateControl(bitrate, mode)]), "-profile:v", profile, "-bf", "0", "-g", `${gop}`]
     },
     qsv: {
         id: "qsv",
@@ -67,7 +90,7 @@ export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
         hardware: true,
         platforms: ["win32", "linux"],
         pixelFormat: "nv12",
-        args: (bitrate, gop, mode) => ["-preset", "veryfast", "-profile:v", "high", "-forced_idr", "1", "-low_delay_brc", "1", "-bf", "0", ...rateControl(bitrate, mode), "-g", `${gop}`]
+        args: ({ bitrate, gop, mode, profile }) => ["-preset", "veryfast", "-profile:v", profile, "-forced_idr", "1", "-low_delay_brc", "1", "-bf", "0", ...rateControl(bitrate, withoutQuality(mode)), "-g", `${gop}`]
     },
     amf: {
         id: "amf",
@@ -76,7 +99,10 @@ export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
         hardware: true,
         platforms: ["win32"],
         pixelFormat: "nv12",
-        args: (bitrate, gop, mode) => ["-usage", "lowlatency", "-quality", "speed", "-rc", mode === "vbr" ? "vbr_peak" : "cbr", "-profile:v", "high", ...rateControl(bitrate, mode), "-g", `${gop}`]
+        args: ({ bitrate, gop, mode, profile }) => {
+            const rc = withoutQuality(mode)
+            return ["-usage", "lowlatency", "-quality", "speed", "-rc", rc === "vbr" ? "vbr_peak" : "cbr", "-profile:v", profile, "-bf", "0", ...rateControl(bitrate, rc), "-g", `${gop}`]
+        }
     },
     vaapi: {
         id: "vaapi",
@@ -87,7 +113,10 @@ export const ENCODER_PROFILES: Record<EncoderId, EncoderProfile> = {
         pixelFormat: "nv12",
         preInput: ["-init_hw_device", `vaapi=va:${VAAPI_DEVICE}`, "-filter_hw_device", "va"],
         filterSuffix: "hwupload",
-        args: (bitrate, gop, mode) => ["-rc_mode", mode === "vbr" ? "VBR" : "CBR", "-profile:v", "high", "-bf", "0", ...rateControl(bitrate, mode), "-g", `${gop}`]
+        args: ({ bitrate, gop, mode, profile }) => {
+            const rc = withoutQuality(mode)
+            return ["-rc_mode", rc === "vbr" ? "VBR" : "CBR", "-profile:v", profile, "-bf", "0", ...rateControl(bitrate, rc), "-g", `${gop}`]
+        }
     }
 }
 
@@ -109,10 +138,24 @@ export function parseAvailableEncoders(stdout: string): EncoderId[] {
     })
 }
 
-export function buildVideoFilter(profile: EncoderProfile, scaleTo?: { width: number; height: number }): string {
+/** Parse the output protocol names out of `ffmpeg -hide_banner -protocols` output. */
+export function parseAvailableProtocols(stdout: string): string[] {
+    const lines = stdout.split(/\r?\n/).map((l) => l.trim())
+    const start = lines.findIndex((l) => /^output:$/i.test(l))
+    if (start < 0) return []
+    return lines.slice(start + 1).filter((l) => /^[a-z0-9_]+$/i.test(l))
+}
+
+/** The pixel format and h264 profile actually used for a chroma mode (4:2:0 when the profile has no 4:4:4). */
+export function resolveChroma(profile: EncoderProfile, chroma?: ChromaMode): { pixelFormat: string; profile: string } {
+    if (chroma === "444" && profile.yuv444) return profile.yuv444
+    return { pixelFormat: profile.pixelFormat, profile: "high" }
+}
+
+export function buildVideoFilter(profile: EncoderProfile, scaleTo?: { width: number; height: number }, chroma?: ChromaMode): string {
     const parts: string[] = []
     if (scaleTo) parts.push(`scale=${scaleTo.width}:${scaleTo.height}:flags=bicubic`)
-    parts.push(`format=${profile.pixelFormat}`)
+    parts.push(`format=${resolveChroma(profile, chroma).pixelFormat}`)
     if (profile.filterSuffix) parts.push(profile.filterSuffix)
     return parts.join(",")
 }
@@ -128,7 +171,8 @@ export interface EncoderCommandOptions {
     fps: number
     /** video bitrate in kbps */
     bitrate: number
-    rateControl?: "cbr" | "vbr"
+    rateControl?: RateControl
+    chroma?: ChromaMode
     enableAudio: boolean
     sampleRate?: number
     /** pixel format of the raw frames on stdin (default bgra) */
@@ -158,11 +202,11 @@ export function buildEncoderCommand(opts: EncoderCommandOptions): string[] {
         args.push("-f", "lavfi", "-i", `anullsrc=channel_layout=stereo:sample_rate=${SAMPLE_RATE}`)
     }
 
-    const baseFilter = buildVideoFilter(profile, scaleTo)
+    const baseFilter = buildVideoFilter(profile, scaleTo, opts.chroma)
     args.push("-vf", `${baseFilter},fps=${opts.fps}`)
     // prefer passthrough fps mode and generate PTS to avoid ffmpeg inserting extra buffering
     args.push("-fps_mode", "passthrough", "-fflags", "+genpts")
-    args.push("-c:v", profile.codec, ...profile.args(opts.bitrate, opts.fps * 2, opts.rateControl))
+    args.push("-c:v", profile.codec, ...profile.args({ bitrate: opts.bitrate, gop: opts.fps * 2, mode: opts.rateControl, profile: resolveChroma(profile, opts.chroma).profile }))
 
     if (opts.enableAudio) {
         args.push("-af", "aresample=async=1:max_soft_comp=10000:first_pts=0")
@@ -185,20 +229,36 @@ export function buildRelayCommand(url: string): string[] {
     return ["-hide_banner", "-loglevel", "warning", "-f", "flv", "-i", "pipe:0", "-c", "copy", "-f", "flv", "-flvflags", "no_sequence_end", url]
 }
 
+/**
+ * Relay process for SRT: the same encode, stream-copied into MPEG-TS (ffmpeg converts the H.264 to Annex B
+ * on its own) and pushed to an SRT listener (vMix SRT input, OBS media source, a decoder or SRT server).
+ * resend_headers repeats PAT/PMT so a receiver that restarts mid-stream picks it back up.
+ */
+export function buildSrtRelayCommand(srtUrl: string): string[] {
+    return ["-hide_banner", "-loglevel", "warning", "-f", "flv", "-i", "pipe:0", "-c", "copy", "-f", "mpegts", "-mpegts_flags", "+resend_headers", "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0", srtUrl]
+}
+
+/** RTMP ingest URL with the stream key appended (SRT and files use their URL as is). */
+export function buildDestinationUrl(destination: { url: string; key: string }): string {
+    // remove trailing slashes
+    const url = destination.url.replace(/\/+$/, "")
+    return destination.key ? `${url}/${destination.key}` : url
+}
+
 /** copy the encoded stream into a fragmented MP4, so the file stays playable even if ffmpeg is killed before it finalizes */
 export function buildFileRelayCommand(filePath: string): string[] {
     return ["-hide_banner", "-loglevel", "warning", "-f", "flv", "-i", "pipe:0", "-c", "copy", "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-y", filePath]
 }
 
 /** Short throwaway encode used to prove the encoder actually works on this machine. */
-export function buildTestEncodeCommand(id: EncoderId): string[] {
+export function buildTestEncodeCommand(id: EncoderId, chroma?: ChromaMode): string[] {
     const profile = getProfile(id)
     const args: string[] = ["-hide_banner", "-loglevel", "error"]
     if (profile.preInput) args.push(...profile.preInput)
     args.push("-f", "lavfi", "-i", "color=black:s=256x144:r=30")
     args.push("-frames:v", "3")
-    args.push("-vf", buildVideoFilter(profile))
-    args.push("-c:v", profile.codec, ...profile.args(500, 60))
+    args.push("-vf", buildVideoFilter(profile, undefined, chroma))
+    args.push("-c:v", profile.codec, ...profile.args({ bitrate: 500, gop: 60, profile: resolveChroma(profile, chroma).profile }))
     args.push("-f", "null", "-")
     return args
 }

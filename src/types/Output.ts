@@ -50,13 +50,27 @@ export interface RtmpDestination {
     enabled: boolean
     /** url is a file path: the encoded stream is recorded there instead of being sent */
     file?: boolean
+    /** absent: inferred from the url scheme (srt:// or not), so older configs keep working */
+    protocol?: "rtmp" | "srt"
+    srt?: SrtOptions
 }
+export interface SrtOptions {
+    /** SRT receive buffer; the larger of the two peers' values is used */
+    latencyMs?: number
+    passphrase?: string
+    streamId?: string
+}
+/** "quality": constant quality capped at the bitrate, so still content costs almost nothing */
+export type RateControl = "cbr" | "vbr" | "quality"
+/** "444": full colour resolution for chroma keying (software x264 unless the hardware encoder supports it) */
+export type ChromaMode = "420" | "444"
 export interface RtmpData {
     streaming?: boolean
     startedAt?: number
     fps?: string | number
     bitrate?: string | number
-    rateControl?: "cbr" | "vbr"
+    rateControl?: RateControl
+    chroma?: ChromaMode
     encoder?: string
     destinations?: RtmpDestination[]
     url?: string // deprecated, only used in v1.6.4

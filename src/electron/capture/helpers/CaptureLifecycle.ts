@@ -1,3 +1,4 @@
+import { activeRtmpDestinations, activeSrtDestinations } from "../../../types/StreamProtocols"
 import { isAudioEnabled } from "../../audio/processAudio"
 import { BlackmagicBridge as BlackmagicSender } from "../../blackmagic/BlackmagicBridge"
 import { OutputHelper } from "../../output/OutputHelper"
@@ -243,9 +244,12 @@ export class CaptureLifecycle {
         allOutputs.forEach((o) => {
             if (!o.id) return
 
-            // a recording is one more destination of the same encode
-            const streaming = !!o.rtmpData?.streaming
-            const destinations = streaming ? (o.rtmpData!.destinations || []).filter((d) => d.enabled && d.url) : []
+            // RTMP destinations wait for "start streaming"; SRT ones run whenever the stream output is on, like NDI.
+            // A recording is one more destination of the same encode.
+            const rtmpDestinations = activeRtmpDestinations(o.rtmpData)
+            const srtDestinations = o.rtmp ? activeSrtDestinations(o.rtmpData) : []
+            const streaming = rtmpDestinations.length > 0 || srtDestinations.length > 0
+            const destinations = [...rtmpDestinations, ...srtDestinations]
             const recording = OutputRecording.destination(o.id)
             if (recording) destinations.push(recording)
             if (!destinations.length) {
@@ -261,11 +265,12 @@ export class CaptureLifecycle {
             // a recording alone gets a bitrate from its pixel rate
             const bitrate = streaming && o.rtmpData!.bitrate ? Number(o.rtmpData!.bitrate) : streaming ? 4000 : Math.round((bounds.width * bounds.height * fps * this.RECORDING_BITS_PER_PIXEL) / 1000)
             if (o.captureOptions?.framerates) o.captureOptions.framerates.rtmp = fps
+            const chroma = streaming ? o.rtmpData?.chroma : undefined
 
             const starting = !EncoderBridge.isRunning(o.id)
             // destination changes only touch relays; the encode keeps running
             // an encoder starting on a still page needs one repaint
-            void EncoderBridge.update(o.id, { width: bounds.width, height: bounds.height, fps, bitrate, rateControl: o.rtmpData?.rateControl, enableAudio: isAudioEnabled(), encoder: getRtmpEncoderSetting(o.id) }, destinations).then(() => {
+            void EncoderBridge.update(o.id, { width: bounds.width, height: bounds.height, fps, bitrate, rateControl: o.rtmpData?.rateControl, chroma, enableAudio: isAudioEnabled(), encoder: getRtmpEncoderSetting(o.id) }, destinations).then(() => {
                 if (starting) OutputHelper.Lifecycle.requestRepaint(o.id)
             })
         })
