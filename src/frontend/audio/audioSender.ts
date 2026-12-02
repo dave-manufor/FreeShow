@@ -1,5 +1,6 @@
 import { get } from "svelte/store"
 import { AUDIO } from "../../types/Channels"
+import { isEncodeActive } from "../../types/StreamProtocols"
 import { keysToID } from "../components/helpers/array"
 import { getFirstActiveOutput } from "../components/helpers/output"
 import { audioRouting, currentWindow, activeRecording, disabledServers, outputs, serverData, special } from "../stores"
@@ -262,7 +263,8 @@ export class AudioSender {
         const rawOutputs = keysToID(get(outputs) || {})
         for (let i = 0; i < rawOutputs.length; i++) {
             const out = rawOutputs[i]
-            const networkOutput = out.ndi || out.omt || out.blackmagic || out.webrtcData?.streaming || out.rtmpData?.streaming
+            // SRT destinations encode without "start streaming", and the encoder waits for audio before it starts
+            const networkOutput = out.ndi || out.omt || out.blackmagic || out.webrtcData?.streaming || out.rtmpData?.streaming || isEncodeActive(out.rtmp, out.rtmpData)
             if (out?.enabled && networkOutput) targets.add(out.id)
         }
 
@@ -357,7 +359,7 @@ export class AudioSender {
         const outputList = keysToID(get(outputs) || {})
         for (let i = 0; i < outputList.length; i++) {
             const a = outputList[i]
-            const networkOutput = a.ndi || a.omt || a.blackmagic || a.webrtcData?.streaming || a.rtmpData?.streaming
+            const networkOutput = a.ndi || a.omt || a.blackmagic || a.webrtcData?.streaming || a.rtmpData?.streaming || isEncodeActive(a.rtmp, a.rtmpData)
             if (a?.enabled && networkOutput) return true
         }
 

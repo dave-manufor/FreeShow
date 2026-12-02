@@ -1108,6 +1108,10 @@ export function updateOutputRtmpData(outputId: string, key: string, value: any) 
         sendMain(Main.SET_RTMP_ENCODER, { outputId, encoder: value })
     }
 
+    // SRT destinations go live without "start streaming": (re)evaluate which outputs get audio,
+    // since the encoder does not start until its audio input has data
+    if (key === "destinations") AudioAnalyser.recorderActivate()
+
     send(OUTPUT, ["SET_VALUE"], { id: outputId, key: "rtmpData", value: newData })
     return newData
 }
