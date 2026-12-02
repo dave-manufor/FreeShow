@@ -4,6 +4,7 @@ import { cardFrameBytes } from "../blackmagic/cardFormat"
 import { RtmpStreamer, setRtmpNoticeListener, setRtmpStatsListener, setRtmpStatusListener } from "../streaming/RtmpStreamer"
 import { ruleViolation } from "../utils/ruleCheck"
 import { FrameServer, type ServedFrame } from "./FrameServer"
+import { nextPaceInterval } from "./pacerIdle"
 
 // Protocol-independent engine for the network sender workers (../ndi/ndiWorker, ../omt/omtWorker), which
 // run it with their own SenderAdapter.
@@ -56,6 +57,8 @@ export type Sender = {
     paceBusy?: number
     paceDue?: boolean
     lastRealSendAt?: number
+    /** when the last changed frame was queued, for the still-frame keepalive */
+    lastRealAt?: number
     realGaps?: number[]
     sendRejected?: number // sends the library accepted but did not put on the wire (OMT: encode failure)
     rejectLogged?: boolean
@@ -85,6 +88,8 @@ export type SenderAdapter = {
 }
 
 const SENDERS: { [id: string]: Sender } = {}
+// outputs with the NDI still-frame keepalive on; kept by id so it survives a sender being recreated
+const IDLE_KEEPALIVE_IDS = new Set<string>()
 const ADAPTERS: { [tag: string]: SenderAdapter } = {}
 let DEFAULT_ADAPTER: SenderAdapter
 
@@ -303,7 +308,7 @@ function schedulePaceTick(id: string) {
     s.paceTimer = setTimeout(() => {
         const sd = SENDERS[id]
         if (!sd) return // stopped
-        const interval = sd.paceInterval || 1000 / 30
+        const interval = nextPaceInterval({ interval: sd.paceInterval || 1000 / 30, idleKeepalive: IDLE_KEEPALIVE_IDS.has(id), lastRealAt: sd.lastRealAt }, Date.now())
         sd.paceNextDue = (sd.paceNextDue || Date.now()) + interval
         if (sd.paceNextDue < Date.now()) sd.paceNextDue = Date.now() + interval // resync, don't burst
         paceTick(id)
@@ -950,6 +955,8 @@ async function captureAndSend(id: string, source: any, opts: { pipe?: number; si
             const md = SENDERS[m]!
             md.offMain = true
             md.paceInterval = interval
+            md.lastRealAt = Date.now()
+            // a timer stretched by the still-frame keepalive is pulled back in just below, so this frame is not held
             if (md.paceTimer && md.paceNextDue && md.paceNextDue > Date.now() + md.paceInterval) {
                 clearTimeout(md.paceTimer)
                 md.paceTimer = undefined
@@ -1279,6 +1286,10 @@ export function runSenderWorker(adapters: SenderAdapter[]) {
                 break
             case "destroy":
                 stopSender(msg.id)
+                break
+            case "pacerIdle":
+                if (msg.enabled) IDLE_KEEPALIVE_IDS.add(msg.id)
+                else IDLE_KEEPALIVE_IDS.delete(msg.id)
                 break
             case "video":
                 sendVideoBuffer(msg.id, Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength), msg.opts)

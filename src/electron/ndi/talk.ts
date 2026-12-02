@@ -2,6 +2,7 @@ import { NDI } from "../../types/Channels"
 import type { Message } from "../../types/Socket"
 import { CaptureHelper } from "../capture/CaptureHelper"
 import { NdiReceiver } from "./NdiReceiver"
+import { NdiSender } from "./NdiSender"
 
 export async function receiveNDI(e: Electron.IpcMainEvent, msg: Message) {
     let data
@@ -17,15 +18,17 @@ export const ndiResponses = {
     CAPTURE_STREAM: (data: { source: { name: string; urlAddress: string; id: string }; outputId: string }) => NdiReceiver.captureStreamNDI(data),
     CAPTURE_DESTROY: (data: { id: string; outputId?: string }) => NdiReceiver.stopReceiversNDI(data),
 
-    NDI_DATA: (data: { id: string; framerate?: number }) => setDataNDI(data)
+    NDI_DATA: (data: { id: string; framerate?: number; idleKeepalive?: boolean }) => setDataNDI(data)
 
     // SEND_CREATE: (outputId: string) => createSenderNDI(outputId),
     // SEND_DESTORY: (data) => stopSenderNDI(data.outputId),
     // SEND_CAPTURE: (data) => startCapture(data.outputId),
 }
 
-export function setDataNDI(data: { id: string; framerate?: number | string }) {
+export function setDataNDI(data: { id: string; framerate?: number | string; idleKeepalive?: boolean }) {
     if (!data?.id) return
+
+    if (data.idleKeepalive !== undefined) NdiSender.setIdleKeepaliveNDI(data.id, !!data.idleKeepalive)
 
     if (data.framerate) {
         if (!CaptureHelper.customFramerates[data.id]) CaptureHelper.customFramerates[data.id] = {}

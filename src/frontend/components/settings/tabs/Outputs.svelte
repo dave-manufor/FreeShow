@@ -474,6 +474,11 @@
     <!-- not sure if we need to toggle this off? -->
     <MaterialToggleSwitch label="settings.transparent" checked={currentOutput.transparent} defaultValue={true} on:change={(e) => updateOutput("transparent", e.detail)} />
 
+    <MaterialToggleSwitch label="Reduce bandwidth on still content" checked={!!currentOutput.ndiData?.idleKeepalive} defaultValue={false} on:change={(e) => updateNdiData(e.detail, "idleKeepalive")} />
+    {#if currentOutput.ndiData?.idleKeepalive}
+        <p class="hint">After 1 s without changes, the unchanged picture is re-sent 5 times per second instead of at the full frame rate. Slide changes still go out immediately. Check that your receiver keeps the source live.</p>
+    {/if}
+
     <!-- Connections count (connection status visible by blue indicator) -->
     <!-- {#if $ndiData[currentOutput?.id || ""]?.connections > 0}
         <div style="padding: 10px;font-size: 0.8em;opacity: 0.4;text-align: center;">

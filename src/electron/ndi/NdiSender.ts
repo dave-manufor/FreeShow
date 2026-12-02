@@ -109,6 +109,11 @@ export class NdiSender {
         worker.postMessage({ type: "create", protocol: "ndi", id, name, groups })
     }
 
+    /** still-frame keepalive: repeats of an unchanged picture slow to a few per second (see capture/pacerIdle) */
+    static setIdleKeepaliveNDI(id: string, enabled: boolean) {
+        this.worker?.postMessage({ type: "pacerIdle", id, enabled })
+    }
+
     static stopSenderNDI(id: string) {
         if (!this.NDI[id]) return
 
